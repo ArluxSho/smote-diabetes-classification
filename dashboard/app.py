@@ -1,3 +1,5 @@
+from pathlib import Path
+
 import joblib
 import numpy as np
 import pandas as pd
@@ -21,7 +23,9 @@ TIM = [  #
     {"nama": "Az Zahra Sam Putri", "nim": "L0124089", "peran": "Anggota 5"},
 ]
 
-ARTIFACT_DIR = "artifacts"
+# folder dicari relatif terhadap lokasi app.py (bukan folder tempat perintah dijalankan)
+ARTIFACT_DIR = Path(__file__).resolve().parent / "artifacts"                  # model DENGAN SMOTE
+ARTIFACT_DIR_NO = Path(__file__).resolve().parent / "artifacts_tanpa_smote"   # model TANPA SMOTE
 
 st.set_page_config(page_title=JUDUL, layout="wide", initial_sidebar_state="collapsed")
 
@@ -119,8 +123,9 @@ def load_results():
 
 
 @st.cache_resource
-def load_models(n_drop: int):
-    return joblib.load(f"{ARTIFACT_DIR}/models_drop_{n_drop}.pkl")
+def load_models(n_drop: int, scenario: str = "smote"):
+    folder = ARTIFACT_DIR if scenario == "smote" else ARTIFACT_DIR_NO
+    return joblib.load(folder / f"models_drop_{n_drop}.pkl")
 
 
 try:
@@ -239,7 +244,7 @@ if page == "Tentang Proyek":
         ("SMOTE", "Menyeimbangkan kelas pada data latih saja."),
         ("Model dan Evaluasi", "Melatih empat algoritma, 10-Fold CV, confusion matrix, 7 metrik, kurva ROC, "
                                "feature importance, dan reduksi fitur."),
-        ("Prediksi", "Memasukkan data pasien dan melihat hasil dari keempat model."),
+        ("Prediksi", "Memasukkan data pasien dan melihat hasil keempat model pada skenario tanpa SMOTE, dengan SMOTE, atau keduanya sekaligus."),
     ]
     for i, (t, d) in enumerate(steps, 1):
         st.markdown(f'<div class="step"><div class="num">{i}</div><div class="txt"><b>{t}</b><br>{d}</div></div>',
@@ -456,11 +461,29 @@ elif page == "Model dan Evaluasi":
 
 # 7. PREDIKSI
 else:
-    models = load_models(n_drop)
-    note(f"Prediksi memakai model dengan <b>{len(ALL_FEATURES) - n_drop} fitur</b>. Isian untuk fitur yang "
-         "dibuang tetap tampil tetapi tidak dipakai model.")
     fs = META["feat_stats"]
     SMOKE = {"never": 0, "former": 1, "not current": 2, "current": 3, "ever": 4}
+    N_FEAT = len(ALL_FEATURES) - n_drop
+
+    # --- pilihan skenario model (tanpa SMOTE / dengan SMOTE / bandingkan) ---
+    no_smote_ready = (ARTIFACT_DIR_NO / f"models_drop_{n_drop}.pkl").exists()
+    if no_smote_ready:
+        scen_opts = ["Tanpa SMOTE", "Dengan SMOTE", "Bandingkan keduanya"]
+    else:
+        scen_opts = ["Dengan SMOTE"]
+        st.warning("Model tanpa SMOTE belum ditemukan. Jalankan sel export di notebook tanpa SMOTE, lalu salin "
+                   "folder 'artifacts_tanpa_smote' ke samping app.py.")
+    if st.session_state.get("pred_scen") not in scen_opts:
+        st.session_state["pred_scen"] = scen_opts[0]
+    scen = st.radio("Skenario model", scen_opts, horizontal=True, key="pred_scen")
+
+    note(f"Prediksi memakai model dengan <b>{N_FEAT} fitur</b>. Isian untuk fitur yang dibuang tetap tampil "
+         "tetapi tidak dipakai model. Skenario <b>Tanpa SMOTE</b> dilatih pada data latih asli, sedangkan "
+         "<b>Dengan SMOTE</b> dilatih pada data latih yang telah diseimbangkan.")
+
+    scen_list = {"Tanpa SMOTE": ["Tanpa SMOTE"], "Dengan SMOTE": ["Dengan SMOTE"],
+                 "Bandingkan keduanya": ["Tanpa SMOTE", "Dengan SMOTE"]}[scen]
+    models_by = {s_: load_models(n_drop, "tanpa" if s_ == "Tanpa SMOTE" else "smote") for s_ in scen_list}
 
     with st.form("form_prediksi"):
         a, b, c = st.columns(3)
@@ -479,32 +502,70 @@ else:
         model_sel = c.selectbox("Model utama", MODEL_NAMES, index=MODEL_NAMES.index("LightGBM"))
         submitted = st.form_submit_button("Prediksi")
 
+    # simpan isian terakhir agar hasil tetap tampil dan ikut berubah saat slider/skenario diganti
     if submitted:
-        row = {"gender": 0 if gender == "Female" else 1, "age": age, "hypertension": int(hyp == "Ya"),
-               "heart_disease": int(heart == "Ya"), "smoking_history": SMOKE[smoking], "bmi": bmi,
-               "HbA1c_level": hba1c, "blood_glucose_level": glu}
+        st.session_state["pred_row"] = {"gender": 0 if gender == "Female" else 1, "age": age,
+                                        "hypertension": int(hyp == "Ya"), "heart_disease": int(heart == "Ya"),
+                                        "smoking_history": SMOKE[smoking], "bmi": bmi,
+                                        "HbA1c_level": hba1c, "blood_glucose_level": glu}
+        st.session_state["pred_model"] = model_sel
 
-        def predict(name):
-            feats = models[name]["features"]
+    row = st.session_state.get("pred_row")
+    if row is not None:
+        model_sel = st.session_state["pred_model"]
+
+        def predict(scenario, name):
+            feats = models_by[scenario][name]["features"]
             x = pd.DataFrame([[row[f] for f in feats]], columns=feats)
-            return float(models[name]["model"].predict_proba(x)[0, 1])
+            return float(models_by[scenario][name]["model"].predict_proba(x)[0, 1])
 
-        p = predict(model_sel)
-        pos = p >= 0.5
-        st.markdown(f'<div class="result-card {"result-pos" if pos else "result-neg"}">'
-                    f'<div class="title">Hasil {model_sel}</div>'
-                    f'<div class="main">{"Berisiko Diabetes" if pos else "Tidak Berisiko Diabetes"}</div>'
-                    f'<div>Probabilitas diabetes: {p*100:.1f}%</div></div>', unsafe_allow_html=True)
+        # kartu hasil model utama (satu kartu per skenario)
+        cols = st.columns(len(scen_list))
+        for col, s_ in zip(cols, scen_list):
+            p = predict(s_, model_sel)
+            pos = p >= 0.5
+            col.markdown(f'<div class="result-card {"result-pos" if pos else "result-neg"}">'
+                         f'<div class="title">Hasil {model_sel} &middot; {s_}</div>'
+                         f'<div class="main">{"Berisiko Diabetes" if pos else "Tidak Berisiko Diabetes"}</div>'
+                         f'<div>Probabilitas diabetes: {p*100:.1f}%</div></div>', unsafe_allow_html=True)
 
         section("Perbandingan Seluruh Model")
-        probs = pd.DataFrame({"Model": MODEL_NAMES, "Probabilitas": [predict(m) for m in MODEL_NAMES]})
+        probs = pd.DataFrame([{"Model": m, "Skenario": s_, "Probabilitas": predict(s_, m)}
+                              for s_ in scen_list for m in MODEL_NAMES])
         probs["Prediksi"] = np.where(probs["Probabilitas"] >= 0.5, "Positif", "Negatif")
-        fig = px.bar(probs, x="Probabilitas", y="Model", orientation="h", color="Model",
-                     color_discrete_map=MODEL_COLORS, text=probs["Probabilitas"].map("{:.1%}".format))
+
+        if len(scen_list) == 1:
+            fig = px.bar(probs, x="Probabilitas", y="Model", orientation="h", color="Model",
+                         color_discrete_map=MODEL_COLORS, text=probs["Probabilitas"].map("{:.1%}".format))
+            fig.update_layout(showlegend=False)
+            tbl = probs[["Model", "Probabilitas", "Prediksi"]]
+            fmt = {"Probabilitas": "{:.2%}"}
+        else:
+            fig = px.bar(probs, x="Probabilitas", y="Model", orientation="h", color="Skenario", barmode="group",
+                         color_discrete_map={"Tanpa SMOTE": PRIMARY, "Dengan SMOTE": ACCENT},
+                         text=probs["Probabilitas"].map("{:.1%}".format))
+            pv = probs.pivot(index="Model", columns="Skenario", values="Probabilitas").reindex(MODEL_NAMES)
+            tbl = pd.DataFrame({
+                "Model": pv.index,
+                "Tanpa SMOTE": pv["Tanpa SMOTE"].values,
+                "Dengan SMOTE": pv["Dengan SMOTE"].values,
+                "Selisih (SMOTE - Tanpa)": (pv["Dengan SMOTE"] - pv["Tanpa SMOTE"]).values,
+                "Prediksi Tanpa SMOTE": np.where(pv["Tanpa SMOTE"].values >= 0.5, "Positif", "Negatif"),
+                "Prediksi Dengan SMOTE": np.where(pv["Dengan SMOTE"].values >= 0.5, "Positif", "Negatif"),
+            })
+            fmt = {"Tanpa SMOTE": "{:.2%}", "Dengan SMOTE": "{:.2%}", "Selisih (SMOTE - Tanpa)": "{:+.2%}"}
+            st.caption("Perbedaan probabilitas antar skenario berkaitan dengan proporsi data latih: skenario Dengan "
+                       "SMOTE dilatih pada proporsi kelas 50:50, sedangkan Tanpa SMOTE pada proporsi asli "
+                       "(sekitar 11% positif).")
         fig.add_vline(x=0.5, line_dash="dash", line_color="#9CA3AF")
-        fig.update_layout(showlegend=False); fig.update_xaxes(range=[0, 1])
-        show(fig, 280)
-        st.dataframe(probs.style.format({"Probabilitas": "{:.2%}"}), hide_index=True)
+        fig.update_xaxes(range=[0, 1])
+        show(fig, 280 if len(scen_list) == 1 else 420)
+        st.dataframe(tbl.style.format(fmt), hide_index=True)
+
+        with st.expander("Fitur yang dipakai tiap model"):
+            st.dataframe(pd.DataFrame([{"Skenario": s_, "Model": m, "Fitur": ", ".join(models_by[s_][m]["features"])}
+                                       for s_ in scen_list for m in MODEL_NAMES]), hide_index=True)
+
         st.markdown('<div class="warn-box">Hasil ini berasal dari model pembelajaran mesin untuk keperluan '
                     'akademik dan bukan diagnosis medis. Konsultasikan dengan tenaga kesehatan.</div>',
                     unsafe_allow_html=True)
