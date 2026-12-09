@@ -123,6 +123,11 @@ def load_results():
 
 
 @st.cache_resource
+def load_results_no():
+    return joblib.load(ARTIFACT_DIR_NO / "results.pkl")
+
+
+@st.cache_resource
 def load_models(n_drop: int, scenario: str = "smote"):
     folder = ARTIFACT_DIR if scenario == "smote" else ARTIFACT_DIR_NO
     return joblib.load(folder / f"models_drop_{n_drop}.pkl")
@@ -385,79 +390,170 @@ elif page == "SMOTE":
 
 # 6. MODEL DAN EVALUASI
 elif page == "Model dan Evaluasi":
+    # --- pilihan skenario model (tanpa SMOTE / dengan SMOTE / bandingkan) ---
+    bundle_no = None
+    if (ARTIFACT_DIR_NO / "results.pkl").exists():
+        bundle_no = load_results_no()
+        if n_drop not in bundle_no["results"]:
+            bundle_no = None
+    if bundle_no is not None:
+        scen_opts = ["Tanpa SMOTE", "Dengan SMOTE", "Bandingkan keduanya"]
+    else:
+        scen_opts = ["Dengan SMOTE"]
+        st.warning("Hasil model tanpa SMOTE belum ditemukan. Jalankan sel export di notebook tanpa SMOTE, lalu salin "
+                   "folder 'artifacts_tanpa_smote' ke samping app.py.")
+    if st.session_state.get("eval_scen") not in scen_opts:
+        st.session_state["eval_scen"] = scen_opts[0]
+    scen = st.radio("Skenario model", scen_opts, horizontal=True, key="eval_scen")
+    scen_list = {"Tanpa SMOTE": ["Tanpa SMOTE"], "Dengan SMOTE": ["Dengan SMOTE"],
+                 "Bandingkan keduanya": ["Tanpa SMOTE", "Dengan SMOTE"]}[scen]
+    multi = len(scen_list) > 1
+
+    # data per skenario: hasil evaluasi, tabel CV, dan tabel importance
+    SC = {"Dengan SMOTE": {"R": R, "cv": META.get("cv"), "imp": META["importance"]}}
+    if bundle_no is not None:
+        SC["Tanpa SMOTE"] = {"R": bundle_no["results"], "cv": bundle_no["meta"].get("cv"),
+                             "imp": bundle_no["meta"]["importance"]}
+    SCEN_COLORS = {"Tanpa SMOTE": PRIMARY, "Dengan SMOTE": ACCENT}
+
+    if multi:
+        ket = ("<b>Tanpa SMOTE</b> dilatih pada data latih asli, sedangkan <b>Dengan SMOTE</b> dilatih pada "
+               "data hasil SMOTE.")
+    elif scen_list[0] == "Dengan SMOTE":
+        ket = "Model dilatih pada data hasil SMOTE."
+    else:
+        ket = "Model dilatih pada data latih asli (tanpa SMOTE)."
     note(f"Hasil pada data uji dengan <b>{len(ALL_FEATURES) - n_drop} fitur</b> "
-         f"(menghapus {n_drop} fitur dengan importance terendah). Model dilatih pada data hasil SMOTE.")
+         f"(menghapus {n_drop} fitur dengan importance terendah). {ket}")
     tabs = st.tabs(["10-Fold CV", "Rekap Metrik", "Confusion Matrix", "Kurva ROC",
                     "Feature Importance", "Semua Fitur vs Fitur Terpilih"])
 
+    def metrics_tbl(s_):
+        Rs = SC[s_]["R"][n_drop]
+        return pd.DataFrame({m: Rs[m]["metrics"] for m in MODEL_NAMES}).T[METRICS]
+
     with tabs[0]:
-        if META.get("cv") is not None:
-            st.caption("Skor 10-Fold Cross-Validation pada data latih (Mean ± Std. Dev.), semua fitur, "
-                       "SMOTE di dalam tiap fold.")
-            st.dataframe(META["cv"].set_index("Model"))
-        else:
-            st.info("Tabel CV tidak tersedia. Jalankan bagian 9 di notebook sebelum sel export.")
+        cols = st.columns(len(scen_list)) if multi else [st.container()]
+        for c_, s_ in zip(cols, scen_list):
+            with c_:
+                cv_s = SC[s_]["cv"]
+                pre = f"**{s_}** · " if multi else ""
+                if cv_s is not None:
+                    st.caption(pre + "Skor 10-Fold Cross-Validation pada data latih (Mean ± Std. Dev.), semua fitur, "
+                               + ("SMOTE di dalam tiap fold." if s_ == "Dengan SMOTE" else "tanpa SMOTE."))
+                    st.dataframe(cv_s.set_index("Model"))
+                else:
+                    st.info(pre + "Tabel CV tidak tersedia. Jalankan bagian 9 di notebook sebelum sel export.")
+        if multi and all(SC[s_]["cv"] is not None for s_ in scen_list):
+            cv_cols = ["Accuracy", "Precision", "Recall", "F1-Score", "ROC-AUC"]
+
+            def cv_mean(df):  # "0.9337 ± 0.0024" -> 0.9337
+                return df.set_index("Model")[cv_cols].apply(
+                    lambda s: s.str.split("±").str[0].str.strip().astype(float))
+            st.caption("Perubahan rata-rata skor CV (Dengan SMOTE dikurangi Tanpa SMOTE)")
+            st.dataframe((cv_mean(SC["Dengan SMOTE"]["cv"]) - cv_mean(SC["Tanpa SMOTE"]["cv"])).style.format("{:+.4f}"))
 
     with tabs[1]:
-        tbl = pd.DataFrame({m: R[n_drop][m]["metrics"] for m in MODEL_NAMES}).T[METRICS]
-        st.dataframe(tbl.style.format("{:.4f}").background_gradient(cmap="Blues", axis=0))
-        long = tbl.reset_index().melt(id_vars="index", var_name="Metrik", value_name="Nilai")
-        fig = px.bar(long, x="Metrik", y="Nilai", color="index", barmode="group",
-                     color_discrete_map=MODEL_COLORS, labels={"index": "Model"})
-        fig.update_yaxes(range=[0, 1.02])
-        show(fig, 400)
+        if not multi:
+            tbl = metrics_tbl(scen_list[0])
+            st.dataframe(tbl.style.format("{:.4f}").background_gradient(cmap="Blues", axis=0))
+            long = tbl.reset_index().melt(id_vars="index", var_name="Metrik", value_name="Nilai")
+            fig = px.bar(long, x="Metrik", y="Nilai", color="index", barmode="group",
+                         color_discrete_map=MODEL_COLORS, labels={"index": "Model"})
+            fig.update_yaxes(range=[0, 1.02])
+            show(fig, 400)
+        else:
+            tbls = {s_: metrics_tbl(s_) for s_ in scen_list}
+            l, r = st.columns(2)
+            with l:
+                st.caption("Tanpa SMOTE")
+                st.dataframe(tbls["Tanpa SMOTE"].style.format("{:.4f}").background_gradient(cmap="Blues", axis=0))
+            with r:
+                st.caption("Dengan SMOTE")
+                st.dataframe(tbls["Dengan SMOTE"].style.format("{:.4f}").background_gradient(cmap="Blues", axis=0))
+            st.caption("Perubahan (Dengan SMOTE dikurangi Tanpa SMOTE)")
+            st.dataframe((tbls["Dengan SMOTE"] - tbls["Tanpa SMOTE"]).style.format("{:+.4f}"))
+            long = pd.concat([t.reset_index().melt(id_vars="index", var_name="Metrik", value_name="Nilai")
+                              .assign(Skenario=s_) for s_, t in tbls.items()])
+            fig = px.bar(long, x="index", y="Nilai", color="Skenario", barmode="group",
+                         facet_col="Metrik", facet_col_wrap=4, category_orders={"Metrik": METRICS},
+                         color_discrete_map=SCEN_COLORS, labels={"index": "Model"},
+                         title="Tanpa SMOTE vs dengan SMOTE per metrik")
+            fig.update_yaxes(range=[0, 1.02])
+            fig.update_xaxes(title=None, tickangle=-45)
+            fig.for_each_annotation(lambda a: a.update(text=a.text.split("=")[-1]))
+            show(fig, 560)
 
     with tabs[2]:
-        st.dataframe(pd.DataFrame({m: R[n_drop][m]["cm"] for m in MODEL_NAMES}).T[["TP", "TN", "FP", "FN"]])
-        cols = st.columns(4)
-        for col, m in zip(cols, MODEL_NAMES):
-            cm = R[n_drop][m]["cm"]
-            fig = px.imshow([[cm["TN"], cm["FP"]], [cm["FN"], cm["TP"]]], text_auto=True,
-                            color_continuous_scale="Blues", x=["Pred 0", "Pred 1"], y=["Aktual 0", "Aktual 1"])
-            fig.update_layout(title=m, coloraxis_showscale=False)
-            show(fig, 300, col)
+        for s_ in scen_list:
+            if multi:
+                section(s_)
+            Rs = SC[s_]["R"][n_drop]
+            st.dataframe(pd.DataFrame({m: Rs[m]["cm"] for m in MODEL_NAMES}).T[["TP", "TN", "FP", "FN"]])
+            cols = st.columns(4)
+            for col, m in zip(cols, MODEL_NAMES):
+                cm = Rs[m]["cm"]
+                fig = px.imshow([[cm["TN"], cm["FP"]], [cm["FN"], cm["TP"]]], text_auto=True,
+                                color_continuous_scale="Blues", x=["Pred 0", "Pred 1"], y=["Aktual 0", "Aktual 1"])
+                fig.update_layout(title=f"{m} · {s_}" if multi else m, coloraxis_showscale=False)
+                show(fig, 300, col)
 
     with tabs[3]:
         fig = go.Figure()
-        for m in MODEL_NAMES:
-            roc, auc = R[n_drop][m]["roc"], R[n_drop][m]["metrics"]["ROC-AUC"]
-            fig.add_trace(go.Scatter(x=roc["fpr"], y=roc["tpr"], mode="lines", name=f"{m} (AUC {auc:.4f})",
-                                     line=dict(color=MODEL_COLORS[m], width=2.5)))
+        for s_ in scen_list:
+            Rs = SC[s_]["R"][n_drop]
+            for m in MODEL_NAMES:
+                roc, auc = Rs[m]["roc"], Rs[m]["metrics"]["ROC-AUC"]
+                nama = f"{m} · {s_} (AUC {auc:.4f})" if multi else f"{m} (AUC {auc:.4f})"
+                fig.add_trace(go.Scatter(x=roc["fpr"], y=roc["tpr"], mode="lines", name=nama,
+                                         line=dict(color=MODEL_COLORS[m], width=2.5,
+                                                   dash="dot" if (multi and s_ == "Tanpa SMOTE") else "solid")))
         fig.add_trace(go.Scatter(x=[0, 1], y=[0, 1], mode="lines", name="Random",
                                  line=dict(color="#9CA3AF", dash="dash")))
         fig.update_layout(xaxis_title="False Positive Rate", yaxis_title="True Positive Rate")
-        show(fig, 460)
+        if multi:
+            st.caption("Garis titik-titik: Tanpa SMOTE. Garis penuh: Dengan SMOTE.")
+        show(fig, 600 if multi else 460)
 
     with tabs[4]:
         model_sel = st.selectbox("Pilih model", MODEL_NAMES, key="fi_model")
-        t = META["importance"][model_sel].reset_index()
-        dropped = set(R[n_drop][model_sel]["dropped"])
-        colors = ["#CBD5E1" if f in dropped else MODEL_COLORS[model_sel] for f in t["Fitur"]]
-        fig = go.Figure()
-        fig.add_trace(go.Bar(x=t["Fitur"], y=t["Importance"], name="Importance", marker_color=colors))
-        fig.add_trace(go.Scatter(x=t["Fitur"], y=t["Kumulatif (%)"], name="Kumulatif (%)", yaxis="y2",
-                                 mode="lines+markers", line=dict(color=ACCENT, dash="dash")))
-        fig.update_layout(yaxis=dict(title="Importance"),
-                          yaxis2=dict(title="Kumulatif (%)", overlaying="y", side="right", range=[0, 105]))
-        show(fig, 420)
-        st.caption("Batang abu-abu adalah fitur yang dibuang pada pengaturan slider saat ini.")
-        st.dataframe(t.style.format({"Importance": "{:.4f}", "Kumulatif (%)": "{:.2f}"}), hide_index=True)
+        cols = st.columns(len(scen_list)) if multi else [st.container()]
+        for c_, s_ in zip(cols, scen_list):
+            with c_:
+                t = SC[s_]["imp"][model_sel].reset_index()
+                dropped = set(SC[s_]["R"][n_drop][model_sel]["dropped"])
+                colors = ["#CBD5E1" if f in dropped else MODEL_COLORS[model_sel] for f in t["Fitur"]]
+                fig = go.Figure()
+                fig.add_trace(go.Bar(x=t["Fitur"], y=t["Importance"], name="Importance", marker_color=colors))
+                fig.add_trace(go.Scatter(x=t["Fitur"], y=t["Kumulatif (%)"], name="Kumulatif (%)", yaxis="y2",
+                                         mode="lines+markers", line=dict(color=ACCENT, dash="dash")))
+                fig.update_layout(yaxis=dict(title="Importance"),
+                                  yaxis2=dict(title="Kumulatif (%)", overlaying="y", side="right", range=[0, 105]))
+                if multi:
+                    fig.update_layout(title=s_)
+                show(fig, 420)
+                st.caption("Batang abu-abu adalah fitur yang dibuang pada pengaturan slider saat ini.")
+                st.dataframe(t.style.format({"Importance": "{:.4f}", "Kumulatif (%)": "{:.2f}"}), hide_index=True)
 
     with tabs[5]:
         if n_drop == 0:
             st.info("Geser slider ke nilai lebih dari 0 untuk melihat perbandingan dengan semua fitur.")
         else:
-            cols_m, rows = ["Accuracy", "Precision", "Recall", "F1-Score", "ROC-AUC"], []
-            for m in MODEL_NAMES:
-                for c in cols_m:
-                    a, b = R[0][m]["metrics"][c], R[n_drop][m]["metrics"][c]
-                    rows.append({"Model": m, "Metrik": c, "Semua Fitur": a, "Fitur Terpilih": b, "Δ": b - a})
-            st.dataframe(pd.DataFrame(rows).style.format(
-                {"Semua Fitur": "{:.4f}", "Fitur Terpilih": "{:.4f}", "Δ": "{:+.4f}"}), hide_index=True, height=420)
-            section("Fitur per Model")
-            st.dataframe(pd.DataFrame([{"Model": m, "Fitur Dibuang": ", ".join(R[n_drop][m]["dropped"]),
-                                        "Fitur Terpilih": ", ".join(R[n_drop][m]["selected"])}
-                                       for m in MODEL_NAMES]), hide_index=True)
+            for s_ in scen_list:
+                Rs = SC[s_]["R"]
+                if multi:
+                    section(s_)
+                cols_m, rows = ["Accuracy", "Precision", "Recall", "F1-Score", "ROC-AUC"], []
+                for m in MODEL_NAMES:
+                    for c in cols_m:
+                        a, b = Rs[0][m]["metrics"][c], Rs[n_drop][m]["metrics"][c]
+                        rows.append({"Model": m, "Metrik": c, "Semua Fitur": a, "Fitur Terpilih": b, "Δ": b - a})
+                st.dataframe(pd.DataFrame(rows).style.format(
+                    {"Semua Fitur": "{:.4f}", "Fitur Terpilih": "{:.4f}", "Δ": "{:+.4f}"}), hide_index=True, height=420)
+                section("Fitur per Model")
+                st.dataframe(pd.DataFrame([{"Model": m, "Fitur Dibuang": ", ".join(Rs[n_drop][m]["dropped"]),
+                                            "Fitur Terpilih": ", ".join(Rs[n_drop][m]["selected"])}
+                                           for m in MODEL_NAMES]), hide_index=True)
 
 # 7. PREDIKSI
 else:
